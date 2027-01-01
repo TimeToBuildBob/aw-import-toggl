@@ -66,6 +66,11 @@ def test_fields(export):
     assert second["data"]["title"] == "(no description)"
 
 
+def test_empty_lines_are_skipped(export):
+    entries = toggl.parse_toggl_csv(export(HEADER + JANE + ",,,,,,,,,,,,,\n\n"), NEW_YORK)
+    assert len(entries) == 2
+
+
 def test_one_person_only(export):
     entries = toggl.parse_toggl_csv(export(HEADER + JANE + JOHN), NEW_YORK)
     with pytest.raises(toggl.ExportError, match="Jane, John"):
@@ -80,6 +85,7 @@ def test_one_person_only(export):
         ("", "no column"),
         (HEADER + JANE.replace("2024-07-15", "7/15/2024"), "Line 3.*Nothing was imported"),
         (HEADER + JANE.replace("01:30:00,", "1.5,"), "Line 2.*1.5"),
+        (HEADER + JANE + ",,,,,,,,,,,,,\n" + JOHN.replace("2024-03-15,11", ",11", 1), "Line 6.*no start date.*Nothing was imported"),
     ],
 )
 def test_other_files_are_refused(export, text, message):
