@@ -1,131 +1,45 @@
 # aw-import-toggl
 
-Import [Toggl Track](https://toggl.com/track/) time entries into [ActivityWatch](https://activitywatch.net).
+Import the time you tracked in [Toggl Track](https://toggl.com/track/) into [ActivityWatch](https://activitywatch.net).
 
-This lets you migrate your historical Toggl data to ActivityWatch, or back-fill ActivityWatch with time tracked in Toggl before your switch.
+Your Toggl history appears in ActivityWatch as a device of its own, `toggl`, next to your computer. On the **Activity** page, projects take the place of programs and descriptions the place of window titles, so your categories can apply to them, too.
 
-## What you get
+## 1. Export from Toggl
 
-- **Preview** your Toggl export before touching ActivityWatch
-- **Import** all entries into a dedicated `aw-import-toggl` bucket
-- Rich terminal output with project/duration summaries
-- JSON output for piping to `jq` or other tools
-- Dry-run mode for safety
-- Works with both production AW server (port 5600) and testing (port 5666)
+In Toggl Track, open **Reports**, then **Detailed**. Choose the dates you want and export the report as CSV. Toggl offers the CSV export only on its [paid plans](https://support.toggl.com/exporting-data); the PDF of the free plan can't be imported.
 
-## Requirements
+Import the file as Toggl made it. A spreadsheet program that saves it again changes the dates.
 
-- Python 3.10+
-- [uv](https://docs.astral.sh/uv/) (recommended) or pip
-- ActivityWatch running locally
+## 2. Import into ActivityWatch
 
-## Installation
+You need ActivityWatch running, and [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches everything else. On Windows, open PowerShell, install uv with `winget install astral-sh.uv`, then close PowerShell and open it again.
 
-```bash
-# With uv (recommended)
-uv tool install aw-import-toggl
+Look at what would be imported, with the name of your file at the end:
 
-# Or from source
-git clone https://github.com/TimeToBuildBob/aw-import-toggl
-cd aw-import-toggl
-uv sync
-source .venv/bin/activate
+```
+uvx --from https://github.com/TimeToBuildBob/aw-import-toggl/archive/refs/heads/main.zip aw-import-toggl preview "Toggl_time_entries.csv"
 ```
 
-## Exporting from Toggl Track
+And import it:
 
-1. Log into [toggl.com/track](https://toggl.com/track/)
-2. Go to **Reports** → **Detailed**
-3. Set your date range (e.g. "This year" or a custom range)
-4. Click **Export** → **Download CSV**
-
-The downloaded file (`Toggl_time_entries_*.csv`) is what you pass to this tool.
-
-## Usage
-
-### Preview your data
-
-```bash
-aw-import-toggl preview Toggl_time_entries_2024.csv
+```
+uvx --from https://github.com/TimeToBuildBob/aw-import-toggl/archive/refs/heads/main.zip aw-import-toggl import "Toggl_time_entries.csv"
 ```
 
-Output:
-```
-Found 1,247 time entries in Toggl_time_entries_2024.csv
+In ActivityWatch, click **Activity**, choose the device `toggl`, and go to a day on which you used Toggl.
 
-              Toggl Entries (first 20)
-┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┓
-┃ Start            ┃ Duration ┃ Project      ┃ Description                   ┃ Tags     ┃
-┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━┩
-│ 2024-01-15 09:00 │  1h 30m  │ My Project   │ Implement authentication       │ backend  │
-│ 2024-01-15 11:00 │     45m  │ My Project   │ Code review                   │ review   │
-│ ...              │          │              │                               │          │
-└──────────────────┴──────────┴──────────────┴───────────────────────────────┴──────────┘
+## Good to know
 
-Total duration: 312:47:23
-Projects: Client Work, Internal, My Project
-```
+- **Time zone:** the file has local times and doesn't say where. They are read in your computer's time zone. If Toggl is set to another one, add it: `--timezone Europe/Stockholm`.
+- **Several people:** if the file has the time of a whole team, add `--user "NAME"` to choose whose to import.
+- **Importing again** adds only what is new. An entry that you changed in Toggl after the first import is added next to the old one; to avoid that, undo the import first.
+- **To undo an import,** delete the buckets `aw-import-toggl-window_toggl` and `aw-import-toggl-afk_toggl` on ActivityWatch's **Data** page. The first version of this tool made one called `aw-import-toggl`, with times shifted by your time zone; delete that one, too.
+- Client, task, tags and the billable flag are kept with each entry. You see them on the **Timeline** page when you click an entry.
+- Entries without any duration are left out.
 
-### Preview as JSON
+## Tried with
 
-```bash
-aw-import-toggl preview Toggl_time_entries_2024.csv --json | jq '.[] | .project' | sort | uniq -c
-```
-
-### Dry run
-
-```bash
-aw-import-toggl import Toggl_time_entries_2024.csv --dry-run
-```
-
-### Import into ActivityWatch
-
-Make sure ActivityWatch is running, then:
-
-```bash
-aw-import-toggl import Toggl_time_entries_2024.csv
-```
-
-This creates a bucket named `aw-import-toggl` containing all your time entries.
-
-### Import into a custom bucket
-
-```bash
-aw-import-toggl import Toggl_time_entries_2024.csv --bucket toggl-2024
-```
-
-### Use testing server
-
-```bash
-aw-import-toggl import Toggl_time_entries_2024.csv --testing
-```
-
-## Event format
-
-Events are inserted with type `toggl.timeentry` and the following data fields:
-
-```json
-{
-  "description": "Implement authentication",
-  "project": "My Project",
-  "client": "Client Name",
-  "task": "Backend work",
-  "tags": ["backend", "feature"],
-  "billable": true,
-  "user": "John Doe"
-}
-```
-
-## Viewing in ActivityWatch
-
-After importing, open the ActivityWatch dashboard and look for the `aw-import-toggl` bucket in the bucket list. You can build custom queries in the Query2 API or use the Timeline view to see your imported data.
-
-## Related tools
-
-- [aw-import-screentime](https://github.com/ActivityWatch/aw-import-screentime) — Import Apple Screen Time data
-- [aw-import-ical](https://github.com/ActivityWatch/aw-import-ical) — Import calendar events
-- [aw-importer-smartertime](https://github.com/ActivityWatch/aw-importer-smartertime) — Import SmarterTime exports
-- [wakatime-aw-connector](https://github.com/nicktendo/wakatime-aw-connector) — WakaTime integration
+Exports from 2016 to 2023, in ActivityWatch v0.14.6. If yours is refused, please [open an issue](https://github.com/TimeToBuildBob/aw-import-toggl/issues) with the first line of the file, which has only the column names.
 
 ## License
 
