@@ -31,7 +31,7 @@ In ActivityWatch, click **Activity**, choose the device `toggl`, and go to a day
 ## Good to know
 
 - **Time zone:** the file has local times and doesn't say where. They are read in your computer's time zone. If Toggl is set to another one, add it: `--timezone Europe/Stockholm`.
-- **Several people:** if the file has the time of a whole team, add `--user "NAME"` to choose whose to import.
+- **Several people:** if the file has the time of a whole team, add `--user "NAME"` to choose whose to import. One import holds one person's time; importing a second person adds it to the same two buckets, and deleting them (see below) undoes it.
 - **Importing again** adds only what is new. An entry that you changed in Toggl after the first import is added next to the old one; to avoid that, undo the import first.
 - **To undo an import,** delete the buckets `aw-import-toggl-window_toggl` and `aw-import-toggl-afk_toggl` on ActivityWatch's **Data** page. The first version of this tool made one called `aw-import-toggl`, with times shifted by your time zone; delete that one, too.
 - Client, task, tags and the billable flag are kept with each entry. You see them on the **Timeline** page when you click an entry.

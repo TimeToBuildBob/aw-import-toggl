@@ -71,9 +71,11 @@ def parse_toggl_csv(path: Path, tz: Optional[ZoneInfo] = None) -> list[dict]:
                     "It has to be the CSV export of Toggl Track's Detailed report."
                 )
             for row in reader:
-                if not (row["Start date"] or "").strip():
-                    continue  # a line of totals
+                if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
+                    continue  # an empty line
                 try:
+                    if not (row["Start date"] or "").strip():
+                        raise ValueError("it has no start date")
                     start = _parse_start(row, tz)
                     duration = parse_duration(row["Duration"] or "")
                 except (ValueError, AttributeError) as e:
