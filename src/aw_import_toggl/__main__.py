@@ -1,24 +1,25 @@
-"""
-Import Toggl Track time entries into ActivityWatch.
+"""Import Toggl Track time entries into ActivityWatch.
 
-Toggl Track exports detailed reports as CSV via:
-  Reports > Detailed > Export as CSV
+Reads the CSV file of Toggl Track's Detailed report. Its dates and times are
+local times, without a time zone:
 
-CSV columns (Toggl Track):
   User, Email, Client, Project, Task, Description, Billable,
   Start date, Start time, End date, End time, Duration, Tags, Amount (USD)
-
-Dates: YYYY-MM-DD, Times: HH:MM:SS, Durations: HH:MM:SS
 """
 
 import csv
 import json
+import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
+import requests
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(
@@ -27,192 +28,244 @@ app = typer.Typer(
 )
 console = Console()
 
-DEFAULT_BUCKET_ID = "aw-import-toggl"
-EVENT_TYPE = "toggl.timeentry"
+AW_API = "http://localhost:5600/api"
+# A device of its own, so that the history never hides what ActivityWatch records.
+HOST = "toggl"
+# The Activity page shows a device only if it has a bucket of both types.
+ENTRIES = (f"aw-import-toggl-window_{HOST}", "currentwindow")
+ACTIVE = (f"aw-import-toggl-afk_{HOST}", "afkstatus")
+NEEDED = ("Start date", "Start time", "Duration")
+CHUNK = 5000
 
 
-def parse_duration(duration_str: str) -> timedelta:
-    """Parse HH:MM:SS duration string into timedelta."""
-    parts = duration_str.strip().split(":")
-    if len(parts) == 3:
-        hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
-    elif len(parts) == 2:
-        hours, minutes, seconds = 0, int(parts[0]), int(parts[1])
-    else:
-        raise ValueError(f"Cannot parse duration: {duration_str!r}")
+class ExportError(Exception):
+    """The file is not one we can import. The message says what to do."""
+
+
+def parse_duration(text: str) -> timedelta:
+    """Parse Toggl's duration, such as 01:30:00."""
+    match = re.fullmatch(r"(\d+):([0-5]?\d):([0-5]?\d)", text.strip())
+    if not match:
+        raise ValueError(f"{text!r} is not a duration such as 01:30:00")
+    hours, minutes, seconds = map(int, match.groups())
     return timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
 
-def parse_toggl_csv(file_path: Path) -> list[dict]:
-    """
-    Parse a Toggl Track detailed report CSV export.
+def _parse_start(row: dict, tz: Optional[ZoneInfo]) -> datetime:
+    text = f"{row['Start date'].strip()} {row['Start time'].strip()}"
+    local = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    # Without a zone, astimezone() takes the time as local to this computer.
+    return local.replace(tzinfo=tz).astimezone(timezone.utc)
 
-    Returns a list of dicts with normalized fields.
-    Skips summary/total rows that Toggl appends at the end of exports.
-    """
-    entries: list[dict] = []
-    with open(file_path, encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        if reader.fieldnames is None:
-            console.print("[red]Error: empty or invalid CSV file.[/red]")
-            raise typer.Exit(1)
 
-        for i, row in enumerate(reader, start=2):
-            # Toggl appends a summary row at the end with empty Start date
-            if not row.get("Start date", "").strip():
-                continue
-            if not row.get("Start time", "").strip():
-                continue
-            # Skip header-like rows that sneak in (edge case)
-            if row.get("Start date", "").strip() == "Start date":
-                continue
-
-            try:
-                start_dt = datetime.strptime(
-                    f"{row['Start date'].strip()} {row['Start time'].strip()}",
-                    "%Y-%m-%d %H:%M:%S",
-                ).replace(tzinfo=timezone.utc)
-                duration = parse_duration(row["Duration"])
-            except (ValueError, KeyError) as e:
-                console.print(f"[yellow]Warning: skipping row {i}: {e}[/yellow]")
-                continue
-
-            tags_raw = (row.get("Tags") or "").strip()
-            tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else []
-
-            entries.append(
-                {
-                    "timestamp": start_dt,
-                    "duration": duration,
-                    "description": (row.get("Description") or "").strip(),
-                    "project": (row.get("Project") or "").strip(),
-                    "client": (row.get("Client") or "").strip(),
-                    "task": (row.get("Task") or "").strip(),
-                    "tags": tags,
-                    "billable": (row.get("Billable") or "").strip().lower() in ("yes", "true", "1"),
-                    "user": (row.get("User") or "").strip(),
-                }
-            )
-
+def parse_toggl_csv(path: Path, tz: Optional[ZoneInfo] = None) -> list[dict]:
+    """Read the entries of a Detailed report; the times are in `tz` or this computer's zone."""
+    entries = []
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            missing = [c for c in NEEDED if c not in (reader.fieldnames or [])]
+            if missing:
+                raise ExportError(
+                    f"This file has no column {' and no column '.join(missing)}. "
+                    "It has to be the CSV export of Toggl Track's Detailed report."
+                )
+            for row in reader:
+                if not (row["Start date"] or "").strip():
+                    continue  # a line of totals
+                try:
+                    start = _parse_start(row, tz)
+                    duration = parse_duration(row["Duration"] or "")
+                except (ValueError, AttributeError) as e:
+                    raise ExportError(
+                        f"Line {reader.line_num}: {e}. If you saved the file again in a "
+                        "spreadsheet program, use the one from Toggl. Nothing was imported."
+                    )
+                if not duration:
+                    continue
+                text = {k: (v or "").strip() for k, v in row.items() if isinstance(k, str)}
+                entries.append(
+                    {
+                        "start": start,
+                        "duration": duration,
+                        "user": text.get("User", ""),
+                        "data": {
+                            "app": text.get("Project") or "(no project)",
+                            "title": text.get("Description") or "(no description)",
+                            "client": text.get("Client", ""),
+                            "task": text.get("Task", ""),
+                            "tags": text.get("Tags", ""),
+                            "billable": text.get("Billable", "").lower() == "yes",
+                        },
+                    }
+                )
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise ExportError(f"Cannot read {path}: {e}")
     return entries
+
+
+def _only_user(entries: list[dict], user: Optional[str]) -> list[dict]:
+    """A workspace's report can hold the time of several people; import one of them."""
+    users = sorted({e["user"] for e in entries})
+    if user is not None:
+        entries = [e for e in entries if e["user"] == user]
+    elif len(users) > 1:
+        raise ExportError(
+            f"This file has the time of several people: {', '.join(users)}. "
+            'Add --user "NAME" to choose one.'
+        )
+    if not entries:
+        raise ExportError("There are no time entries to import in this file.")
+    return entries
+
+
+def _load(file: Path, tz_name: Optional[str], user: Optional[str]) -> list[dict]:
+    try:
+        tz = ZoneInfo(tz_name) if tz_name else None
+    except (KeyError, ValueError, OSError):
+        console.print(f"[red]Unknown time zone {escape(str(tz_name))}. Example: Europe/Stockholm[/red]")
+        raise typer.Exit(1)
+    try:
+        return _only_user(parse_toggl_csv(file, tz), user)
+    except ExportError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        raise typer.Exit(1)
+
+
+def _format_duration(duration: timedelta) -> str:
+    minutes, seconds = divmod(int(duration.total_seconds()), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m {seconds:02d}s"
+
+
+def _event(start: datetime, duration: timedelta, data: dict) -> dict:
+    return {"timestamp": start.isoformat(), "duration": duration.total_seconds(), "data": data}
+
+
+def _start(event: dict) -> datetime:
+    return datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+
+
+def _key(event: dict) -> tuple:
+    return _start(event), round(event["duration"]), json.dumps(event["data"], sort_keys=True)
+
+
+def active_periods(events: list[dict]) -> list[dict]:
+    """The time covered by any entry, each moment once, as "not away" events."""
+    periods: list[list[datetime]] = []
+    for event in sorted(events, key=_start):
+        start = _start(event)
+        end = start + timedelta(seconds=event["duration"])
+        if periods and start <= periods[-1][1]:
+            periods[-1][1] = max(periods[-1][1], end)
+        else:
+            periods.append([start, end])
+    return [_event(start, end - start, {"status": "not-afk"}) for start, end in periods]
+
+
+class Bucket:
+    def __init__(self, aw_url: str, name: str, bucket_type: str) -> None:
+        self.url = f"{aw_url}/0/buckets/{name}"
+        body = {"client": "aw-import-toggl", "type": bucket_type, "hostname": HOST}
+        resp = requests.post(self.url, json=body, timeout=10)
+        if resp.status_code != 304:  # 304: the bucket exists
+            resp.raise_for_status()
+
+    def events(self) -> list[dict]:
+        resp = requests.get(f"{self.url}/events", params={"limit": -1}, timeout=300)
+        resp.raise_for_status()
+        return resp.json()
+
+    def add_missing(self, events: list[dict], stored: list[dict]) -> int:
+        """Add the events that are not stored yet, and return how many."""
+        have = Counter(map(_key, stored))
+        new = []
+        for event in events:
+            key = _key(event)
+            if have[key]:
+                have[key] -= 1
+            else:
+                new.append(event)
+        for i in range(0, len(new), CHUNK):
+            requests.post(
+                f"{self.url}/events", json=new[i : i + CHUNK], timeout=300
+            ).raise_for_status()
+        return len(new)
+
+    def replace(self, events: list[dict]) -> None:
+        """Make the bucket hold exactly these events."""
+        stored = self.events()
+        wanted = set(map(_key, events))
+        self.add_missing(events, stored)
+        for event in stored:
+            if _key(event) not in wanted:
+                requests.delete(f"{self.url}/events/{event['id']}", timeout=10).raise_for_status()
+
+
+FILE = typer.Argument(..., help="The CSV export of Toggl Track's Detailed report")
+TIMEZONE = typer.Option(
+    None, "--timezone", help="Time zone set in Toggl, if not this computer's, e.g. Europe/Stockholm"
+)
+USER = typer.Option(None, "--user", help="Whose time, if the file has several people")
 
 
 @app.command()
 def preview(
-    file: Path = typer.Argument(..., help="Path to Toggl Track CSV export file"),
+    file: Path = FILE,
+    tz: Optional[str] = TIMEZONE,
+    user: Optional[str] = USER,
     limit: int = typer.Option(20, "--limit", "-n", help="Max rows to show"),
-    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+    json_output: bool = typer.Option(False, "--json", help="Print all entries as JSON"),
 ) -> None:
-    """Preview time entries from a Toggl CSV export without importing."""
-    entries = parse_toggl_csv(file)
-    if not entries:
-        console.print("[yellow]No entries found in file.[/yellow]")
-        raise typer.Exit(0)
-
+    """Show what would be imported, without importing it."""
+    entries = _load(file, tz, user)
     if json_output:
-        output = [
-            {
-                "timestamp": e["timestamp"].isoformat(),
-                "duration_seconds": int(e["duration"].total_seconds()),
-                **{k: v for k, v in e.items() if k not in ("timestamp", "duration")},
-            }
-            for e in entries[:limit]
-        ]
-        print(json.dumps(output, indent=2))
+        print(json.dumps([_event(e["start"], e["duration"], e["data"]) for e in entries], indent=2))
         return
 
-    console.print(f"[green]Found {len(entries)} time entries in {file.name}[/green]\n")
-
-    table = Table(title=f"Toggl Entries (first {min(limit, len(entries))})")
-    table.add_column("Start", style="cyan", no_wrap=True)
-    table.add_column("Duration", justify="right")
-    table.add_column("Project", style="blue")
-    table.add_column("Description")
-    table.add_column("Tags", style="dim")
-
+    table = Table(title=f"{len(entries)} time entries, the first {min(limit, len(entries))}")
+    for column in ("Start", "Duration", "Project", "Description", "Tags"):
+        table.add_column(column)
     for entry in entries[:limit]:
-        h, rem = divmod(int(entry["duration"].total_seconds()), 3600)
-        m, s = divmod(rem, 60)
-        dur = f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+        start = entry["start"].astimezone(ZoneInfo(tz) if tz else None)
         table.add_row(
-            entry["timestamp"].strftime("%Y-%m-%d %H:%M"),
-            dur,
-            entry["project"] or "—",
-            (entry["description"] or "—")[:60],
-            ", ".join(entry["tags"]) or "—",
+            f"{start:%Y-%m-%d %H:%M}",
+            _format_duration(entry["duration"]),
+            escape(entry["data"]["app"]),
+            escape(entry["data"]["title"][:60]),
+            escape(entry["data"]["tags"]),
         )
-
     console.print(table)
-
     total = sum((e["duration"] for e in entries), timedelta())
-    projects = sorted({e["project"] for e in entries if e["project"]})
-    console.print(f"\n[bold]Total duration:[/bold] {total}")
-    if projects:
-        console.print(f"[bold]Projects:[/bold] {', '.join(projects)}")
+    console.print(f"Total: {_format_duration(total)}")
 
 
 @app.command(name="import")
 def import_data(
-    file: Path = typer.Argument(..., help="Path to Toggl Track CSV export file"),
-    bucket_id: str = typer.Option(
-        DEFAULT_BUCKET_ID, "--bucket", "-b", help="ActivityWatch bucket ID"
-    ),
-    testing: bool = typer.Option(
-        False, "--testing", help="Use testing AW server (port 5666)"
-    ),
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Parse and validate without importing"
-    ),
+    file: Path = FILE,
+    tz: Optional[str] = TIMEZONE,
+    user: Optional[str] = USER,
+    aw_url: str = typer.Option(AW_API, "--aw-url", help="ActivityWatch API URL"),
 ) -> None:
-    """Import Toggl Track time entries into an ActivityWatch bucket."""
-    # Import here to keep CLI fast when aw-client isn't installed
+    """Import the time entries. Importing a file again adds only what is new."""
+    entries = _load(file, tz, user)
+    events = [_event(e["start"], e["duration"], e["data"]) for e in entries]
     try:
-        from aw_client import ActivityWatchClient
-        from aw_core.models import Event
-    except ImportError:
-        console.print("[red]Error: aw-client not installed. Run: pip install aw-client[/red]")
+        bucket = Bucket(aw_url, *ENTRIES)
+        added = bucket.add_missing(events, bucket.events())
+        Bucket(aw_url, *ACTIVE).replace(active_periods(bucket.events()))
+    except requests.ConnectionError:
+        console.print(f"[red]Cannot connect to ActivityWatch at {aw_url}. Is it running?[/red]")
+        raise typer.Exit(1)
+    except requests.RequestException as e:
+        console.print(f"[red]The import failed: {escape(str(e))}[/red]")
         raise typer.Exit(1)
 
-    entries = parse_toggl_csv(file)
-    if not entries:
-        console.print("[yellow]No entries to import.[/yellow]")
-        raise typer.Exit(0)
-
-    total = sum((e["duration"] for e in entries), timedelta())
-    projects = sorted({e["project"] for e in entries if e["project"]})
-    console.print(f"[green]Parsed {len(entries)} entries[/green] (total: {total})")
-    if projects:
-        console.print(f"Projects: {', '.join(projects)}")
-
-    if dry_run:
-        console.print("[yellow]Dry run — skipping import.[/yellow]")
-        console.print(f"Would create bucket [bold]{bucket_id}[/bold] and insert {len(entries)} events.")
-        return
-
-    client = ActivityWatchClient("aw-import-toggl", testing=testing)
-    client.create_bucket(bucket_id, event_type=EVENT_TYPE)
-    console.print(f"Bucket [bold]{bucket_id}[/bold] ready.")
-
-    events = [
-        Event(
-            timestamp=e["timestamp"],
-            duration=e["duration"],
-            data={
-                "description": e["description"],
-                "project": e["project"],
-                "client": e["client"],
-                "task": e["task"],
-                "tags": e["tags"],
-                "billable": e["billable"],
-                "user": e["user"],
-            },
-        )
-        for e in entries
-    ]
-
-    client.insert_events(bucket_id, events)
+    days = [e["start"].astimezone() for e in entries]
+    console.print(f"[green]{len(events)} time entries, {added} of them new.[/green]")
     console.print(
-        f"[green]✓ Imported {len(events)} events into bucket [bold]{bucket_id}[/bold][/green]"
+        f'In ActivityWatch, click Activity, choose the device "{HOST}", and go to a day '
+        f"between {min(days):%Y-%m-%d} and {max(days):%Y-%m-%d}."
     )
 
 
